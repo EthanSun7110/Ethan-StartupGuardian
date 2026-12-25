@@ -30,8 +30,21 @@ namespace StartupGuardianUI
         public DateTime? LastLaunchUtc;
         public int ConsecutiveLaunchMisses;
         public bool IsPaused;
+        public LaunchPrivilegeMode PrivilegeMode = LaunchPrivilegeMode.Auto;
+        public bool AutoRequiresAdmin;
+        public string AutoPrivilegeReason;
         public EntryStatus Status;
         public string StatusDetail;
+
+        public bool EffectiveRequiresAdmin
+        {
+            get
+            {
+                if (PrivilegeMode == LaunchPrivilegeMode.Admin) return true;
+                if (PrivilegeMode == LaunchPrivilegeMode.Standard) return false;
+                return AutoRequiresAdmin;
+            }
+        }
     }
 
     public sealed class GuardianConfig
@@ -41,6 +54,7 @@ namespace StartupGuardianUI
         public bool MinimizeToTrayOnClose = true;
         public bool GlobalPaused = false;
         public bool InitialFolderImported = false;
+        public bool DarkMode = false;
     }
 
     public sealed class LogItem
@@ -131,6 +145,9 @@ namespace StartupGuardianUI
                         LastLaunchUtc = e.LastLaunchUtc,
                         ConsecutiveLaunchMisses = e.ConsecutiveLaunchMisses,
                         IsPaused = e.IsPaused,
+                        PrivilegeMode = e.PrivilegeMode,
+                        AutoRequiresAdmin = e.AutoRequiresAdmin,
+                        AutoPrivilegeReason = e.AutoPrivilegeReason,
                         Status = e.Status,
                         StatusDetail = e.StatusDetail
                     });
@@ -169,6 +186,38 @@ namespace StartupGuardianUI
             }
             AddLog("INFO", paused ? "已暂停全局守护" : "已恢复全局守护");
             Tick(false, true);
+        }
+
+        public void SetDarkMode(bool darkMode)
+        {
+            lock (_sync)
+            {
+                if (Config.DarkMode == darkMode) return;
+                Config.DarkMode = darkMode;
+                SaveConfigInternal();
+            }
+            RaiseStateChanged();
+        }
+
+        public void SetEntryPrivilegeMode(string targetPath, LaunchPrivilegeMode mode)
+        {
+            string name = targetPath;
+            lock (_sync)
+            {
+                GuardedEntry e;
+                if (_entries.TryGetValue(targetPath, out e))
+                {
+                    name = e.DisplayName;
+                    e.PrivilegeMode = mode;
+                    string reason;
+                    e.AutoRequiresAdmin = PrivilegeHelper.RequiresAdminPrivilege(e.TargetPath, out reason);
+                    e.AutoPrivilegeReason = reason;
+                    SaveConfigInternal();
+                }
+            }
+            string label = mode == LaunchPrivilegeMode.Auto ? "自动识别" : (mode == LaunchPrivilegeMode.Admin ? "管理员权限" : "普通权限");
+            AddLog("INFO", string.Format("已切换启动权限 [{0}]: {1}", label, name));
+            RaiseStateChanged();
         }
 
         public void SetEntryPaused(string targetPath, bool paused)
@@ -302,6 +351,9 @@ namespace StartupGuardianUI
                         return true;
                     }
 
+                    string reason;
+                    bool autoAdmin = PrivilegeHelper.RequiresAdminPrivilege(targetExe, out reason);
+
                     GuardedEntry entry = new GuardedEntry
                     {
                         DisplayName = displayName,
@@ -310,6 +362,9 @@ namespace StartupGuardianUI
                         Arguments = args ?? "",
                         WorkingDirectory = workDir ?? Path.GetDirectoryName(targetExe),
                         IsPaused = false,
+                        PrivilegeMode = LaunchPrivilegeMode.Auto,
+                        AutoRequiresAdmin = autoAdmin,
+                        AutoPrivilegeReason = reason,
                         Status = EntryStatus.Missing,
                         StatusDetail = "等待检查"
                     };
@@ -424,15 +479,47 @@ namespace StartupGuardianUI
                 if (!File.Exists(e.TargetPath))
                     throw new FileNotFoundException("目标程序不存在");
 
-                ProcessStartInfo psi = new ProcessStartInfo(e.TargetPath);
-                if (!string.IsNullOrEmpty(e.Arguments))
-                    psi.Arguments = e.Arguments;
-                psi.UseShellExecute = true;
-                psi.WorkingDirectory = !string.IsNullOrEmpty(e.WorkingDirectory) && Directory.Exists(e.WorkingDirectory)
+                string autoReason;
+                bool autoAdmin = PrivilegeHelper.RequiresAdminPrivilege(e.TargetPath, out autoReason);
+                lock (_sync)
+                {
+                    e.AutoRequiresAdmin = autoAdmin;
+                    e.AutoPrivilegeReason = autoReason;
+                }
+
+                bool needAdmin = e.PrivilegeMode == LaunchPrivilegeMode.Admin ||
+                                 (e.PrivilegeMode == LaunchPrivilegeMode.Auto && autoAdmin);
+                bool selfElevated = AutostartHelper.IsElevated();
+                string workDir = !string.IsNullOrEmpty(e.WorkingDirectory) && Directory.Exists(e.WorkingDirectory)
                     ? e.WorkingDirectory
                     : Path.GetDirectoryName(e.TargetPath);
 
-                using (Process p = Process.Start(psi)) { }
+                string launchModeTag;
+
+                if (selfElevated && !needAdmin)
+                {
+                    int win32Err;
+                    if (PrivilegeHelper.LaunchDeElevated(e.TargetPath, e.Arguments, workDir, out win32Err))
+                    {
+                        launchModeTag = "普通权限";
+                    }
+                    else if (win32Err == 740) // ERROR_ELEVATION_REQUIRED
+                    {
+                        AddLog("WARN", e.DisplayName + " 系统要求管理员权限，已自动改用管理员权限启动");
+                        StartWithProcessStart(e, workDir, false);
+                        launchModeTag = "管理员";
+                    }
+                    else
+                    {
+                        throw new System.ComponentModel.Win32Exception(win32Err, "降权启动失败 (Win32=" + win32Err + ")");
+                    }
+                }
+                else
+                {
+                    bool requestRunAs = (!selfElevated && e.PrivilegeMode == LaunchPrivilegeMode.Admin);
+                    StartWithProcessStart(e, workDir, requestRunAs);
+                    launchModeTag = (selfElevated || needAdmin) ? "管理员" : "普通权限";
+                }
 
                 lock (_sync)
                 {
@@ -447,7 +534,7 @@ namespace StartupGuardianUI
                         }
                     }
                 }
-                AddLog("INFO", (manual ? "手动启动: " : "自动拉起: ") + e.DisplayName);
+                AddLog("INFO", string.Format("{0} [{1}]: {2}", manual ? "手动启动" : "自动拉起", launchModeTag, e.DisplayName));
             }
             catch (Exception ex)
             {
@@ -455,9 +542,22 @@ namespace StartupGuardianUI
             }
         }
 
+        private static void StartWithProcessStart(GuardedEntry e, string workDir, bool requestRunAs)
+        {
+            ProcessStartInfo psi = new ProcessStartInfo(e.TargetPath);
+            if (!string.IsNullOrEmpty(e.Arguments))
+                psi.Arguments = e.Arguments;
+            psi.UseShellExecute = true;
+            psi.WorkingDirectory = workDir;
+            if (requestRunAs)
+                psi.Verb = "runas";
+            using (Process p = Process.Start(psi)) { }
+        }
+
         private EntryStatus CheckProcessState(GuardedEntry entry, out string detail)
         {
             bool running = false;
+            bool runningElevated = false;
             bool inaccessible = false;
             int matchedPid = 0;
 
@@ -472,6 +572,9 @@ namespace StartupGuardianUI
                     {
                         running = true;
                         matchedPid = p.Id;
+                        bool? elev = PrivilegeHelper.IsProcessElevated(p.Id);
+                        if (elev.HasValue && elev.Value)
+                            runningElevated = true;
                     }
                 }
                 catch
@@ -490,7 +593,12 @@ namespace StartupGuardianUI
 
             if (running)
             {
-                detail = "PID " + matchedPid;
+                if (runningElevated)
+                {
+                    detail = "管理员 · PID " + matchedPid;
+                    return EntryStatus.RunningElevated;
+                }
+                detail = "普通权限 · PID " + matchedPid;
                 return EntryStatus.Running;
             }
             if (inaccessible)
@@ -579,6 +687,8 @@ namespace StartupGuardianUI
                 if (nPaused != null) bool.TryParse(nPaused.InnerText, out cfg.GlobalPaused);
                 XmlNode nImported = doc.SelectSingleNode("/guardian/initialFolderImported");
                 if (nImported != null) bool.TryParse(nImported.InnerText, out cfg.InitialFolderImported);
+                XmlNode nDark = doc.SelectSingleNode("/guardian/darkMode");
+                if (nDark != null) bool.TryParse(nDark.InnerText, out cfg.DarkMode);
 
                 XmlNodeList itemNodes = doc.SelectNodes("/guardian/items/item");
                 if (itemNodes != null)
@@ -594,6 +704,17 @@ namespace StartupGuardianUI
                         bool paused = false;
                         bool.TryParse(GetChildText(node, "isPaused"), out paused);
 
+                        LaunchPrivilegeMode privMode = LaunchPrivilegeMode.Auto;
+                        string privStr = GetChildText(node, "privilegeMode");
+                        if (!string.IsNullOrEmpty(privStr))
+                        {
+                            try { privMode = (LaunchPrivilegeMode)Enum.Parse(typeof(LaunchPrivilegeMode), privStr, true); }
+                            catch { privMode = LaunchPrivilegeMode.Auto; }
+                        }
+
+                        string autoReason;
+                        bool autoAdmin = PrivilegeHelper.RequiresAdminPrivilege(target, out autoReason);
+
                         _entries[target] = new GuardedEntry
                         {
                             DisplayName = name,
@@ -602,6 +723,9 @@ namespace StartupGuardianUI
                             Arguments = args ?? "",
                             WorkingDirectory = workDir ?? Path.GetDirectoryName(target),
                             IsPaused = paused,
+                            PrivilegeMode = privMode,
+                            AutoRequiresAdmin = autoAdmin,
+                            AutoPrivilegeReason = autoReason,
                             Status = EntryStatus.Missing,
                             StatusDetail = "等待检查"
                         };
@@ -634,6 +758,7 @@ namespace StartupGuardianUI
                 AppendNode(doc, root, "minimizeToTrayOnClose", Config.MinimizeToTrayOnClose.ToString());
                 AppendNode(doc, root, "globalPaused", Config.GlobalPaused.ToString());
                 AppendNode(doc, root, "initialFolderImported", Config.InitialFolderImported.ToString());
+                AppendNode(doc, root, "darkMode", Config.DarkMode.ToString());
 
                 XmlElement itemsEl = doc.CreateElement("items");
                 foreach (GuardedEntry e in _entries.Values)
@@ -644,6 +769,7 @@ namespace StartupGuardianUI
                     AppendNode(doc, itemEl, "arguments", e.Arguments);
                     AppendNode(doc, itemEl, "workingDirectory", e.WorkingDirectory);
                     AppendNode(doc, itemEl, "isPaused", e.IsPaused.ToString());
+                    AppendNode(doc, itemEl, "privilegeMode", e.PrivilegeMode.ToString());
                     itemsEl.AppendChild(itemEl);
                 }
                 root.AppendChild(itemsEl);

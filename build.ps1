@@ -87,10 +87,13 @@ if (-not (Test-Path $csc)) { throw "csc.exe not found at $csc" }
 
 $sources = @(
     (Join-Path $root 'Program.cs'),
+    (Join-Path $root 'PrivilegeHelper.cs'),
     (Join-Path $root 'GuardianEngine.cs'),
     (Join-Path $root 'AutostartHelper.cs'),
-    (Join-Path $root 'MainForm.cs'),
-    (Join-Path $root 'SettingsForm.cs')
+    (Join-Path $root 'Theme.cs'),
+    (Join-Path $root 'Views.cs'),
+    (Join-Path $root 'SubViews.cs'),
+    (Join-Path $root 'MainForm.cs')
 )
 
 $argsList = @(
